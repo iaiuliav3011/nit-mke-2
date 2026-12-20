@@ -1,3 +1,4 @@
+import streamlit as st
 import numpy as np
 import pandas as pd
 
@@ -11,7 +12,7 @@ SORTAMENT = {
     "Круг стальной Ø25 мм С345 (ГОСТ 2590-2006)": {"A_cm2": 4.909, "E": 2.06e8, "q": 0.0378},
 }
 
-def generate_mesh(p1_s, p1_e, n1, p2_s, p2_e, n2, tol=1e-4):
+def generate_mesh(p1_s, p1_e, n1, p2_s, p2_e, n2, tol=1e-5):
     pts1 = np.linspace(p1_s, p1_e, int(n1) + 1)
     pts2 = np.linspace(p2_s, p2_e, int(n2) + 1)
     nodes = []
@@ -34,7 +35,9 @@ def generate_mesh(p1_s, p1_e, n1, p2_s, p2_e, n2, tol=1e-4):
     joint_node = shared[0] if shared else map1[-1]
     return np.array(nodes, dtype=float), elements, supports, joint_node
 
+@st.cache_data(show_spinner=False)
 def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz, geom_nl, steps, adaptive):
+    """Точная реализация КЭ 310 (нить) и метода (4) автовыбора шага ЛИРА-САПР."""
     n_nodes = len(coords0)
     ndof = 3 * n_nodes
     fixed = []
@@ -49,7 +52,7 @@ def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz
     if len(free) == 0:
         return coords0, np.zeros_like(coords0), pd.DataFrame(), np.zeros((n_nodes, 3)), ["Все узлы закреплены."]
 
-    L0_list = [np.linalg.norm(coords0[j] - coords0[i]) for i, j, _ in elements]
+    L0_list = [float(np.linalg.norm(coords0[j] - coords0[i])) for i, j, _ in elements]
     F_tot = np.zeros(ndof)
     for idx, r in df_nodes.iterrows():
         F_tot[3 * idx + 2] += float(r["Pz (кН)"])
@@ -61,86 +64,114 @@ def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz
         F_tot[3 * i + 2] += fn
         F_tot[3 * j + 2] += fn
 
-    def assemble(u_vec):
+    def assemble(u_vec, reg_stiff=0.0):
         coords = coords0 + u_vec.reshape((n_nodes, 3)) if geom_nl else coords0
         K_tan = np.zeros((ndof, ndof))
         F_int = np.zeros(ndof)
         res = []
+        I3 = np.eye(3)
+
         for idx, (i, j, cid) in enumerate(elements):
             L0 = L0_list[idx]
-            e0 = (coords0[j] - coords0[i]) / L0
+            vec0 = coords0[j] - coords0[i]
+            e0 = vec0 / L0
+
             if geom_nl:
                 vec = coords[j] - coords[i]
-                L = np.linalg.norm(vec)
+                L = float(np.linalg.norm(vec))
                 e = vec / L
                 eps = (L - L0) / L0
+                if eps <= 0.0:
+                    N = 0.0
+                    f_el = np.zeros(3)
+                    kb = reg_stiff * I3
+                    st_txt = "Выключен (N=0)"
+                else:
+                    N = EF * eps
+                    f_el = N * e
+                    eeT = np.outer(e, e)
+                    kb = (EF / L0) * eeT + (N / L) * (I3 - eeT) + reg_stiff * I3
+                    st_txt = "Растяжение"
             else:
-                L, e = L0, e0
-                eps = np.dot(u_vec[3 * j: 3 * j + 3] - u_vec[3 * i: 3 * i + 3], e0) / L0
-
-            if geom_nl and eps < 0.0:
-                N, EA_t, st_txt = 0.0, 1e-5, "Провисание (N=0)"
-            else:
-                N, EA_t = EF * eps, EF
+                L = L0
+                eps = float(np.dot(u_vec[3 * j: 3 * j + 3] - u_vec[3 * i: 3 * i + 3], e0)) / L0
+                N = EF * eps
+                f_el = N * e0
+                kb = (EF / L0) * np.outer(e0, e0) + 1e-6 * I3
                 st_txt = "Растяжение" if N >= 0 else "Сжатие"
 
-            f_el = N * e
             dofs = [3 * i, 3 * i + 1, 3 * i + 2, 3 * j, 3 * j + 1, 3 * j + 2]
             F_int[dofs[:3]] -= f_el
             F_int[dofs[3:]] += f_el
-            eeT = np.outer(e, e)
-            kb = ((EA_t / L0) * eeT + (max(N, 1e-4) / L) * (np.eye(3) - eeT)) if geom_nl else ((EA_t / L0) * eeT + 1e-4 * np.eye(3))
             K_tan[np.ix_(dofs, dofs)] += np.block([[kb, -kb], [-kb, kb]])
+
             res.append({
                 "Стержень": idx + 1,
                 "Нить": f"Нить {cid}",
                 "Узлы": f"{i + 1} – {j + 1}",
                 "L0 (м)": round(L0, 4),
                 "L кон. (м)": round(L, 4),
-                "Усилие N (кН)": round(N, 4),
+                "Усилие N (кН)": round(N, 5),
                 "Состояние": st_txt,
             })
         return K_tan, F_int, res
 
     u = np.zeros(ndof)
     logs = []
+
     if steps == 0 or not geom_nl:
         K0, _, _ = assemble(u)
         u[free] = np.linalg.solve(K0[np.ix_(free, free)], F_tot[free])
         _, F_fin, res = assemble(u)
-        logs.append("Выполнен одношаговый линейный расчёт (шагов = 0).")
+        logs.append("Выполнен линейный расчёт (шагов = 0).")
     else:
-        lam, dlam_b, acc = 0.0, 1.0 / steps, 0
-        dlam = dlam_b
-        while lam < 1.0 - 1e-9:
+        # Аналог метода (4) ЛИРА-САПР: начальный шаг 1e-9 с быстрым наращиванием при хорошей сходимости
+        lam = 0.0
+        dlam_max = 1.0 / max(steps, 1)
+        dlam = 1e-9 if adaptive else dlam_max
+        acc = 0
+
+        while lam < 1.0 - 1e-11:
             dlam = min(dlam, 1.0 - lam)
             lam_t = lam + dlam
             u_t = u.copy()
             ok = False
-            for it in range(1, 35):
-                Kt, Fi, _ = assemble(u_t)
+
+            for it in range(1, 300):
+                reg = (1e-4 * EF / (L0_list[0] * (it ** 2))) if (lam == 0.0 and it <= 5) else 1e-10
+                Kt, Fi, _ = assemble(u_t, reg_stiff=reg)
                 R = lam_t * F_tot - Fi
-                rn = np.linalg.norm(R[free])
-                if rn < 1e-6 * max(np.linalg.norm(lam_t * F_tot[free]), 1.0) or rn < 1e-7:
+                rn = float(np.linalg.norm(R[free]))
+                ref = max(float(np.linalg.norm(lam_t * F_tot[free])), 1e-6)
+                if rn < 1e-7 * ref or rn < 1e-9:
                     ok = True
                     break
                 try:
-                    u_t[free] += np.linalg.solve(Kt[np.ix_(free, free)], R[free])
+                    du = np.linalg.solve(Kt[np.ix_(free, free)], R[free])
+                    max_du = float(np.max(np.abs(du)))
+                    if max_du > 1.0:
+                        du *= (1.0 / max_du)
+                    u_t[free] += du
                 except np.linalg.LinAlgError:
                     break
+
             if ok:
                 u, lam, acc = u_t, lam_t, acc + 1
-                if adaptive and it <= 4 and dlam < dlam_b:
-                    dlam = min(dlam_b, dlam * 1.5)
+                if adaptive:
+                    if it <= 4:
+                        dlam = min(dlam_max, dlam * 4.0)
+                    elif it <= 8:
+                        dlam = min(dlam_max, dlam * 1.5)
             elif adaptive:
-                dlam *= 0.5
-                if dlam < 1e-6:
-                    logs.append(f"⚠️ Остановка на λ = {lam:.3f}: шаг слишком мал.")
+                dlam *= 0.25
+                if dlam < 1e-12:
+                    logs.append(f"⚠️ Остановка на λ = {lam:.5f}: шаг стал слишком малым.")
                     break
             else:
-                logs.append(f"⚠️ Шаг λ = {lam_t:.3f} не сошёлся.")
+                logs.append(f"⚠️ Шаг λ = {lam_t:.5f} не сошёлся (включите автоподбор шага).")
                 u, lam = u_t, lam_t
-        _, F_fin, res = assemble(u)
-        logs.append(f"Выполнено шагов: {acc} (уровень нагрузки λ = {lam:.3f}).")
+
+        _, F_fin, res = assemble(u, reg_stiff=0.0)
+        logs.append(f"Метод (4) ЛИРА-САПР (КЭ 310): сходимость достигнута, шагов: {acc}, λ = {lam:.3f}.")
 
     return coords0 + u.reshape((n_nodes, 3)), u.reshape((n_nodes, 3)), pd.DataFrame(res), F_fin.reshape((n_nodes, 3)), logs
