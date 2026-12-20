@@ -2,15 +2,14 @@ import numpy as np
 import pandas as pd
 
 SORTAMENT = {
-    "Канат одинарной свивки Ø10 мм (ГОСТ 3062-80)": {"A_cm2": 0.588, "E": 1.3e8, "q": 0.0049, "Ny": 75.0},
-    "Канат одинарной свивки Ø15 мм (ГОСТ 3063-80)": {"A_cm2": 1.320, "E": 1.3e8, "q": 0.0110, "Ny": 168.0},
-    "Канат двойной свивки Ø20 мм (ГОСТ 7668-80)": {"A_cm2": 1.850, "E": 1.1e8, "q": 0.0155, "Ny": 215.0},
-    "Канат двойной свивки Ø28 мм (ГОСТ 7668-80)": {"A_cm2": 3.620, "E": 1.1e8, "q": 0.0305, "Ny": 420.0},
-    "Круг стальной Ø16 мм С245 (ГОСТ 2590-2006)": {"A_cm2": 2.011, "E": 2.06e8, "q": 0.0155, "Ny": 49.3},
-    "Круг стальной Ø20 мм С245 (ГОСТ 2590-2006)": {"A_cm2": 3.142, "E": 2.06e8, "q": 0.0242, "Ny": 77.0},
-    "Круг стальной Ø25 мм С345 (ГОСТ 2590-2006)": {"A_cm2": 4.909, "E": 2.06e8, "q": 0.0378, "Ny": 169.4},
+    "Канат одинарной свивки Ø10 мм (ГОСТ 3062-80)": {"A_cm2": 0.588, "E": 1.3e8, "q": 0.0049},
+    "Канат одинарной свивки Ø15 мм (ГОСТ 3063-80)": {"A_cm2": 1.320, "E": 1.3e8, "q": 0.0110},
+    "Канат двойной свивки Ø20 мм (ГОСТ 7668-80)": {"A_cm2": 1.850, "E": 1.1e8, "q": 0.0155},
+    "Канат двойной свивки Ø28 мм (ГОСТ 7668-80)": {"A_cm2": 3.620, "E": 1.1e8, "q": 0.0305},
+    "Круг стальной Ø16 мм С245 (ГОСТ 2590-2006)": {"A_cm2": 2.011, "E": 2.06e8, "q": 0.0155},
+    "Круг стальной Ø20 мм С245 (ГОСТ 2590-2006)": {"A_cm2": 3.142, "E": 2.06e8, "q": 0.0242},
+    "Круг стальной Ø25 мм С345 (ГОСТ 2590-2006)": {"A_cm2": 4.909, "E": 2.06e8, "q": 0.0378},
 }
-
 
 def generate_mesh(p1_s, p1_e, n1, p2_s, p2_e, n2, tol=1e-4):
     pts1 = np.linspace(p1_s, p1_e, int(n1) + 1)
@@ -31,10 +30,11 @@ def generate_mesh(p1_s, p1_e, n1, p2_s, p2_e, n2, tol=1e-4):
     ]
     ends = [map1[0], map1[-1], map2[0], map2[-1]]
     supports = [idx for idx in set(ends) if ends.count(idx) == 1]
-    return np.array(nodes, dtype=float), elements, supports
+    shared = [idx for idx in set(map1) if idx in set(map2)]
+    joint_node = shared[0] if shared else map1[-1]
+    return np.array(nodes, dtype=float), elements, supports, joint_node
 
-
-def run_solver(coords0, elements, df_nodes, EF, Ny, q1, q2, geom_nl, phys_nl, steps, adaptive):
+def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz, geom_nl, steps, adaptive):
     n_nodes = len(coords0)
     ndof = 3 * n_nodes
     fixed = []
@@ -53,6 +53,9 @@ def run_solver(coords0, elements, df_nodes, EF, Ny, q1, q2, geom_nl, phys_nl, st
     F_tot = np.zeros(ndof)
     for idx, r in df_nodes.iterrows():
         F_tot[3 * idx + 2] += float(r["Pz (кН)"])
+    if 0 <= extra_node_idx < n_nodes:
+        F_tot[3 * extra_node_idx + 2] += float(extra_Pz)
+
     for idx, (i, j, cid) in enumerate(elements):
         fn = 0.5 * (q1 if cid == 1 else q2) * L0_list[idx]
         F_tot[3 * i + 2] += fn
@@ -75,19 +78,11 @@ def run_solver(coords0, elements, df_nodes, EF, Ny, q1, q2, geom_nl, phys_nl, st
                 L, e = L0, e0
                 eps = np.dot(u_vec[3 * j: 3 * j + 3] - u_vec[3 * i: 3 * i + 3], e0) / L0
 
-            if phys_nl:
-                if eps <= 0.0:
-                    N, EA_t, st_txt = 0.0, 1e-5, "Выключен (провисание)"
-                elif eps <= Ny / EF:
-                    N, EA_t, st_txt = EF * eps, EF, "Растяжение (упруго)"
-                else:
-                    N, EA_t, st_txt = Ny + 0.01 * EF * (eps - Ny / EF), 0.01 * EF, "Пластичность"
+            if geom_nl and eps < 0.0:
+                N, EA_t, st_txt = 0.0, 1e-5, "Провисание (N=0)"
             else:
-                if geom_nl and eps < 0.0:
-                    N, EA_t, st_txt = 0.0, 1e-5, "Провисание (N=0)"
-                else:
-                    N, EA_t = EF * eps, EF
-                    st_txt = "Растяжение" if N >= 0 else "Сжатие"
+                N, EA_t = EF * eps, EF
+                st_txt = "Растяжение" if N >= 0 else "Сжатие"
 
             f_el = N * e
             dofs = [3 * i, 3 * i + 1, 3 * i + 2, 3 * j, 3 * j + 1, 3 * j + 2]
@@ -96,16 +91,24 @@ def run_solver(coords0, elements, df_nodes, EF, Ny, q1, q2, geom_nl, phys_nl, st
             eeT = np.outer(e, e)
             kb = ((EA_t / L0) * eeT + (max(N, 1e-4) / L) * (np.eye(3) - eeT)) if geom_nl else ((EA_t / L0) * eeT + 1e-4 * np.eye(3))
             K_tan[np.ix_(dofs, dofs)] += np.block([[kb, -kb], [-kb, kb]])
-            res.append({"Стержень": idx + 1, "Нить": f"Нить {cid}", "Узлы": f"{i + 1} – {j + 1}", "L0 (м)": round(L0, 4), "L кон. (м)": round(L, 4), "Усилие N (кН)": round(N, 4), "Состояние": st_txt})
+            res.append({
+                "Стержень": idx + 1,
+                "Нить": f"Нить {cid}",
+                "Узлы": f"{i + 1} – {j + 1}",
+                "L0 (м)": round(L0, 4),
+                "L кон. (м)": round(L, 4),
+                "Усилие N (кН)": round(N, 4),
+                "Состояние": st_txt,
+            })
         return K_tan, F_int, res
 
     u = np.zeros(ndof)
     logs = []
-    if steps == 0 or (not geom_nl and not phys_nl):
+    if steps == 0 or not geom_nl:
         K0, _, _ = assemble(u)
         u[free] = np.linalg.solve(K0[np.ix_(free, free)], F_tot[free])
         _, F_fin, res = assemble(u)
-        logs.append("Выполнен линейный расчёт (шагов = 0).")
+        logs.append("Выполнен одношаговый линейный расчёт (шагов = 0).")
     else:
         lam, dlam_b, acc = 0.0, 1.0 / steps, 0
         dlam = dlam_b
