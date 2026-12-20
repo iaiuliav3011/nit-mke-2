@@ -5,7 +5,6 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 def _cable_profile(coords0, disp, elements, df_elements, cable_id):
-    """Сбор координат s по длине нити, перемещений dX, dZ и продольных усилий N."""
     sub_els = [(idx, i, j) for idx, (i, j, cid) in enumerate(elements) if cid == cable_id]
     s_nodes = [0.0]
     dx_nodes = [float(disp[sub_els[0][1], 0])]
@@ -26,6 +25,15 @@ def _cable_profile(coords0, disp, elements, df_elements, cable_id):
 
     return s_nodes, dx_nodes, dz_nodes, s_bars, n_bars
 
+def _build_lines(pts, elements, target_cid=None):
+    xs, ys, zs = [], [], []
+    for i, j, cid in elements:
+        if target_cid is None or cid == target_cid:
+            xs.extend([pts[i, 0], pts[j, 0], None])
+            ys.extend([pts[i, 1], pts[j, 1], None])
+            zs.extend([pts[i, 2], pts[j, 2], None])
+    return xs, ys, zs
+
 def render_results(coords0, elements, edited_nodes, disp, df_elements, reactions, logs):
     for msg in logs:
         st.warning(msg) if "⚠️" in msg else st.success(msg)
@@ -36,31 +44,31 @@ def render_results(coords0, elements, edited_nodes, disp, df_elements, reactions
     m3.metric("Макс. перемещение ΔY (м)", f"{np.max(np.abs(disp[:, 1])):.4f}")
     m4.metric("Макс. усилие N (кН)", f"{df_elements['Усилие N (кН)'].max():.3f}" if not df_elements.empty else "0.0")
 
-    # --- 3D-модель ---
     st.subheader("3D-модель системы нитей")
     vis_col1, vis_col2 = st.columns([1, 3])
     scale = vis_col1.slider("Масштаб отображения прогибов", 1.0, 50.0, 1.0, 0.5)
-    show_nums = vis_col2.checkbox("Показывать номера узлов на 3D-схеме", value=True)
+    show_nums = vis_col2.checkbox("Показывать номера узлов на 3D-схеме", value=False)
 
     coords_vis = coords0 + disp * scale
     fig_3d = go.Figure()
 
-    for idx, (i, j, _) in enumerate(elements):
-        fig_3d.add_trace(go.Scatter3d(
-            x=[coords0[i, 0], coords0[j, 0]], y=[coords0[i, 1], coords0[j, 1]], z=[coords0[i, 2], coords0[j, 2]],
-            mode="lines", line=dict(color="gray", width=2, dash="dash"),
-            name="Исходная схема" if idx == 0 else None, showlegend=(idx == 0), hoverinfo="skip",
-        ))
+    x0, y0, z0 = _build_lines(coords0, elements)
+    fig_3d.add_trace(go.Scatter3d(
+        x=x0, y=y0, z=z0, mode="lines",
+        line=dict(color="gray", width=2, dash="dash"), name="Исходная схема", hoverinfo="skip"
+    ))
 
-    for idx, (i, j, cid) in enumerate(elements):
-        color = "royalblue" if cid == 1 else "darkorange"
-        name = "Нить 1 (деформ.)" if cid == 1 else "Нить 2 (деформ.)"
-        show_leg = (idx == 0) or (cid == 2 and elements[idx - 1][2] == 1)
-        fig_3d.add_trace(go.Scatter3d(
-            x=[coords_vis[i, 0], coords_vis[j, 0]], y=[coords_vis[i, 1], coords_vis[j, 1]], z=[coords_vis[i, 2], coords_vis[j, 2]],
-            mode="lines+markers", line=dict(color=color, width=5), marker=dict(size=3, color=color),
-            name=name, showlegend=show_leg,
-        ))
+    x1, y1, z1 = _build_lines(coords_vis, elements, target_cid=1)
+    fig_3d.add_trace(go.Scatter3d(
+        x=x1, y=y1, z=z1, mode="lines+markers",
+        line=dict(color="royalblue", width=5), marker=dict(size=3, color="royalblue"), name="Нить 1 (деформ.)"
+    ))
+
+    x2, y2, z2 = _build_lines(coords_vis, elements, target_cid=2)
+    fig_3d.add_trace(go.Scatter3d(
+        x=x2, y=y2, z=z2, mode="lines+markers",
+        line=dict(color="darkorange", width=5), marker=dict(size=3, color="darkorange"), name="Нить 2 (деформ.)"
+    ))
 
     sup_mask = edited_nodes["X"] | edited_nodes["Y"] | edited_nodes["Z"]
     fig_3d.add_trace(go.Scatter3d(
@@ -77,11 +85,10 @@ def render_results(coords0, elements, edited_nodes, disp, df_elements, reactions
 
     fig_3d.update_layout(
         scene=dict(xaxis_title="X (м)", yaxis_title="Y (м)", zaxis_title="Z (м)", aspectmode="data"),
-        height=520, margin=dict(l=0, r=0, b=0, t=20),
+        height=500, margin=dict(l=0, r=0, b=0, t=20),
     )
     st.plotly_chart(fig_3d, use_container_width=True)
 
-    # --- Плоские 2D-эпюры ---
     st.subheader("Плоские 2D-эпюры продольных сил N и прогибов по осям X и Z")
     s1, dx1, dz1, sb1, nb1 = _cable_profile(coords0, disp, elements, df_elements, 1)
     s2, dx2, dz2, sb2, nb2 = _cable_profile(coords0, disp, elements, df_elements, 2)
@@ -89,28 +96,19 @@ def render_results(coords0, elements, edited_nodes, disp, df_elements, reactions
     fig_2d = make_subplots(
         rows=3, cols=2,
         subplot_titles=(
-            "Нить 1: Продольные силы N (кН)",
-            "Нить 2: Продольные силы N (кН)",
-            "Нить 1: Перемещения по оси X — ΔX (м)",
-            "Нить 2: Перемещения по оси X — ΔX (м)",
-            "Нить 1: Прогибы по оси Z — ΔZ (м)",
-            "Нить 2: Прогибы по оси Z — ΔZ (м)",
+            "Нить 1: Продольные силы N (кН)", "Нить 2: Продольные силы N (кН)",
+            "Нить 1: Перемещения по оси X — ΔX (м)", "Нить 2: Перемещения по оси X — ΔX (м)",
+            "Нить 1: Прогибы по оси Z — ΔZ (м)", "Нить 2: Прогибы по оси Z — ΔZ (м)",
         ),
-        vertical_spacing=0.11,
-        horizontal_spacing=0.08,
+        vertical_spacing=0.11, horizontal_spacing=0.08,
     )
 
-    # Ряд 1: Продольные силы N
-    fig_2d.add_trace(go.Scatter(x=sb1, y=nb1, mode="lines", fill="tozeroy", line=dict(color="royalblue", width=2.5), name="N1 (кН)"), row=1, col=1)
-    fig_2d.add_trace(go.Scatter(x=sb2, y=nb2, mode="lines", fill="tozeroy", line=dict(color="darkorange", width=2.5), name="N2 (кН)"), row=1, col=2)
-
-    # Ряд 2: Перемещения по оси X
-    fig_2d.add_trace(go.Scatter(x=s1, y=dx1, mode="lines+markers", fill="tozeroy", line=dict(color="mediumseagreen", width=2.5), marker=dict(size=5), name="ΔX1 (м)"), row=2, col=1)
-    fig_2d.add_trace(go.Scatter(x=s2, y=dx2, mode="lines+markers", fill="tozeroy", line=dict(color="mediumpurple", width=2.5), marker=dict(size=5), name="ΔX2 (м)"), row=2, col=2)
-
-    # Ряд 3: Прогибы по оси Z
-    fig_2d.add_trace(go.Scatter(x=s1, y=dz1, mode="lines+markers", fill="tozeroy", line=dict(color="teal", width=2.5), marker=dict(size=5), name="ΔZ1 (м)"), row=3, col=1)
-    fig_2d.add_trace(go.Scatter(x=s2, y=dz2, mode="lines+markers", fill="tozeroy", line=dict(color="crimson", width=2.5), marker=dict(size=5), name="ΔZ2 (м)"), row=3, col=2)
+    fig_2d.add_trace(go.Scatter(x=sb1, y=nb1, mode="lines", fill="tozeroy", line=dict(color="royalblue", width=2.5)), row=1, col=1)
+    fig_2d.add_trace(go.Scatter(x=sb2, y=nb2, mode="lines", fill="tozeroy", line=dict(color="darkorange", width=2.5)), row=1, col=2)
+    fig_2d.add_trace(go.Scatter(x=s1, y=dx1, mode="lines+markers", fill="tozeroy", line=dict(color="mediumseagreen", width=2.5), marker=dict(size=4)), row=2, col=1)
+    fig_2d.add_trace(go.Scatter(x=s2, y=dx2, mode="lines+markers", fill="tozeroy", line=dict(color="mediumpurple", width=2.5), marker=dict(size=4)), row=2, col=2)
+    fig_2d.add_trace(go.Scatter(x=s1, y=dz1, mode="lines+markers", fill="tozeroy", line=dict(color="teal", width=2.5), marker=dict(size=4)), row=3, col=1)
+    fig_2d.add_trace(go.Scatter(x=s2, y=dz2, mode="lines+markers", fill="tozeroy", line=dict(color="crimson", width=2.5), marker=dict(size=4)), row=3, col=2)
 
     fig_2d.update_xaxes(title_text="Длина нити s (м)", showgrid=True)
     fig_2d.update_yaxes(title_text="N (кН)", row=1, col=1, showgrid=True)
@@ -120,10 +118,9 @@ def render_results(coords0, elements, edited_nodes, disp, df_elements, reactions
     fig_2d.update_yaxes(title_text="ΔZ (м)", row=3, col=1, showgrid=True)
     fig_2d.update_yaxes(title_text="ΔZ (м)", row=3, col=2, showgrid=True)
 
-    fig_2d.update_layout(height=850, showlegend=False, margin=dict(l=10, r=10, b=10, t=40))
+    fig_2d.update_layout(height=820, showlegend=False, margin=dict(l=10, r=10, b=10, t=40))
     st.plotly_chart(fig_2d, use_container_width=True)
 
-    # --- Таблицы ---
     st.subheader("Табличные результаты")
     t1, t2, t3 = st.tabs(["Усилия в стержнях", "Перемещения узлов", "Опорные реакции"])
     with t1:
