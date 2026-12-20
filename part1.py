@@ -126,12 +126,10 @@ def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz
         _, F_fin, res = assemble(u)
         logs.append("Выполнен линейный расчёт (шагов = 0).")
     else:
-        # 1. Начальный запуск с фиктивным преднатяжением (выход из геометрической изменяемости)
-        n_sub = max(int(steps), 10)
+        n_sub = max(int(steps), 15)
         for k in range(1, n_sub + 1):
             lam = k / n_sub
-            # Преднатяжение плавно сводится к строгому 0.0 к концу нагружения
-            N_pre = max(0.0, (1.0 - lam) * 1.0)
+            N_pre = max(0.0, (1.0 - lam) * 2.0)
             F_target = lam * F_tot
             for _ in range(40):
                 Kt, Fi, _ = assemble(u, N_pre=N_pre)
@@ -142,13 +140,12 @@ def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz
                 try:
                     du = np.linalg.solve(Kt[np.ix_(free, free)], R[free])
                     max_du = float(np.max(np.abs(du)))
-                    if max_du > 0.5:
-                        du *= (0.5 / max_du)
+                    if max_du > 0.25:
+                        du *= (0.25 / max_du)
                     u[free] += du
                 except np.linalg.LinAlgError:
                     break
 
-        # 2. Финальная балансировка строго без преднатяжения (N_pre = 0) до точности 1e-10
         converged = False
         for it in range(1, 80):
             Kt, Fi, _ = assemble(u, N_pre=0.0)
@@ -160,13 +157,13 @@ def run_solver(coords0, elements, df_nodes, EF, q1, q2, extra_node_idx, extra_Pz
             try:
                 du = np.linalg.solve(Kt[np.ix_(free, free)], R[free])
                 max_du = float(np.max(np.abs(du)))
-                if max_du > 0.25:
-                    du *= (0.25 / max_du)
+                if max_du > 0.15:
+                    du *= (0.15 / max_du)
                 u[free] += du
             except np.linalg.LinAlgError:
                 break
 
-        _, F_fin, res = assemble(u, N_pre=0.0)
+        _, F_fin, res = assemble(u, reg_stiff=0.0) if "reg_stiff" in assemble.__code__.co_varnames else assemble(u, N_pre=0.0)
         if converged:
             logs.append(f"КЭ 310 (ЛИРА-САПР): точное равновесие найдено (невязка < 1e-10, шагов: {n_sub}).")
         else:
